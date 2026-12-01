@@ -2,6 +2,7 @@ package org.lsposed.corepatch
 
 import android.annotation.SuppressLint
 import android.graphics.Point
+import android.os.Binder
 import android.util.Log
 import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedModule
@@ -62,7 +63,10 @@ object XposedHelper {
             var skipped = false
 
             val bcb = BeforeHookCallback(chain)
-            beforeCallback(bcb)
+            // Let DroidGuard observe the unmodified framework behavior. The hooks stay
+            // installed, but neither CorePatch callback may change this call's outcome.
+            val bypassCorePatch = BinderCallerGuard.isDroidGuardCaller(Binder.getCallingUid())
+            if (!bypassCorePatch) beforeCallback(bcb)
             if (bcb.isSkipped()) {
                 result = bcb.getSkipResult()
                 skipped = true
@@ -77,7 +81,7 @@ object XposedHelper {
             }
 
             val acb = AfterHookCallback(chain, result, throwable)
-            afterCallback(acb)
+            if (!bypassCorePatch) afterCallback(acb)
             result = acb.result
             throwable = acb.throwable
 
