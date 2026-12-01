@@ -2,7 +2,10 @@ package org.lsposed.corepatch.hook
 
 import android.annotation.SuppressLint
 import android.os.Build
+import android.os.Binder
+import org.lsposed.corepatch.BinderCallerGuard
 import org.lsposed.corepatch.Config
+import org.lsposed.corepatch.XposedHelper.hookAround
 import org.lsposed.corepatch.XposedHelper.hookBefore
 import org.lsposed.corepatch.XposedHelper.hostClassLoader
 
@@ -24,15 +27,23 @@ object VerifyingSessionHook : BaseHook() {
             verifyingSessionClazz.getDeclaredField("mInstallFlags").apply { isAccessible = true }
         val handleStartVerifyMethod =
             verifyingSessionClazz.declaredMethods.first { m -> m.name == "handleStartVerify" }
-        hookBefore(handleStartVerifyMethod) { callback ->
-            if (Config.isDisableVerificationAgentEnabled()) {
-                val session = callback.thisObject ?: return@hookBefore
-                installFlagsField.setInt(
-                    session,
-                    installFlagsField.getInt(session) or INSTALL_DISABLE_VERIFICATION
-                )
-            }
-        }
+        hookAround(
+            handleStartVerifyMethod,
+            before = { callback ->
+                val session = callback.thisObject
+                BinderCallerGuard.enterVerifyingSession(session)
+                if (Config.isDisableVerificationAgentEnabled() &&
+                    !BinderCallerGuard.isDroidGuardCaller(Binder.getCallingUid()) &&
+                    session != null
+                ) {
+                    installFlagsField.setInt(
+                        session,
+                        installFlagsField.getInt(session) or INSTALL_DISABLE_VERIFICATION
+                    )
+                }
+            },
+            after = { BinderCallerGuard.exitInstallerScope() },
+        )
 
         val isAdbVerificationEnabledMethod =
             verifyingSessionClazz.declaredMethods.first { m ->

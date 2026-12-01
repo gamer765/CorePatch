@@ -4,7 +4,6 @@ import android.annotation.SuppressLint
 import org.lsposed.corepatch.BinderCallerGuard
 import org.lsposed.corepatch.Config
 import org.lsposed.corepatch.XposedHelper.deoptimize
-import org.lsposed.corepatch.XposedHelper.findClassIfExists
 import org.lsposed.corepatch.XposedHelper.hookAround
 import org.lsposed.corepatch.XposedHelper.hookBefore
 import org.lsposed.corepatch.XposedHelper.hostClassLoader
@@ -25,19 +24,6 @@ object PackageInstallerSessionHook : BaseHook() {
                     method,
                     before = { callback ->
                         BinderCallerGuard.enterPackageInstallerSession(callback.thisObject)
-                    },
-                    after = { BinderCallerGuard.exitInstallerScope() },
-                )
-            }
-
-        findClassIfExists("com.android.server.pm.VerifyingSession")
-            ?.declaredMethods
-            ?.filter { it.name == "start" && it.parameterCount == 0 }
-            ?.forEach { method ->
-                hookAround(
-                    method,
-                    before = { callback ->
-                        BinderCallerGuard.enterVerifyingSession(callback.thisObject)
                     },
                     after = { BinderCallerGuard.exitInstallerScope() },
                 )
