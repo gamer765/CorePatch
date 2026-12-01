@@ -1,10 +1,8 @@
 package org.lsposed.corepatch.hook
 
 import android.annotation.SuppressLint
-import android.os.Binder
 import org.lsposed.corepatch.BinderCallerGuard
 import org.lsposed.corepatch.Config
-import org.lsposed.corepatch.XposedHelper.hookAround
 import org.lsposed.corepatch.XposedHelper.deoptimize
 import org.lsposed.corepatch.XposedHelper.hookBefore
 import org.lsposed.corepatch.XposedHelper.hostClassLoader
@@ -24,27 +22,13 @@ object PackageInstallerSessionHook : BaseHook() {
                     method.parameterCount == 0 && method.returnType == Boolean::class.java
             } ?: return
 
-        packageInstallerSessionClazz.declaredMethods
-            .filter { method -> method.name == "commit" }
-            .forEach { method ->
-                // Capture the Binder caller before commit is forwarded to the session
-                // Handler, where Binder.getCallingUid() only reports system_server.
-                hookAround(
-                    method,
-                    beforeCallback = { callback ->
-                        BinderCallerGuard.recordPackageInstallerSessionCaller(
-                            callback.thisObject,
-                            Binder.getCallingUid(),
-                        )
-                    },
-                    skipCallbacksForDroidGuard = false,
-                )
-            }
-
         // Deoptimize caller so inlined checks still reach hook
         val startDeveloperVerificationSessionMethod =
-            packageInstallerSessionClazz.declaredMethods.first { method ->
+            packageInstallerSessionClazz.declaredMethods.firstOrNull { method ->
                 method.name == "startDeveloperVerificationSession"
+            } ?: run {
+                log("startDeveloperVerificationSession not found; skipping hook")
+                return
             }
         if (!deoptimize(startDeveloperVerificationSessionMethod)) {
             log("failed to deoptimize startDeveloperVerificationSession")

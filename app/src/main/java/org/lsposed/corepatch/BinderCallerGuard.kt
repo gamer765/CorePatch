@@ -1,88 +1,60 @@
 package org.lsposed.corepatch
 
 import android.os.Binder
-import android.os.Process
+import android.os.SystemClock
 import java.lang.reflect.Field
-import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
-import java.util.WeakHashMap
 
 /** Skips CorePatch's behavior for calls originating from the user's DroidGuard app. */
 internal object BinderCallerGuard {
     private const val TARGET_PACKAGE = "com.hunterx.droidguard"
     private const val UID_PER_USER = 100_000
-    private const val UID_NOT_FOUND = -1
+    private const val POSITIVE_CACHE_TTL_MS = 5 * 60 * 1000L
+    private const val NEGATIVE_CACHE_TTL_MS = 5 * 1000L
 
-    private val targetUidByUser = ConcurrentHashMap<Int, Int>()
-    private val clearedIdentityCallers = ThreadLocal.withInitial { mutableListOf<IdentityFrame>() }
-    private val pendingIdentityClears = ThreadLocal.withInitial { mutableListOf<Int?>() }
-    private val resolvingTargetUid = ThreadLocal.withInitial { false }
-    private val sessionCallers = Collections.synchronizedMap(WeakHashMap<Any, Int>())
+    private data class CachedUid(val uid: Int?, val expiresAt: Long)
+    private data class SessionUidFields(
+        val originalInstallerUid: Field?,
+        val installerUid: Field?,
+    )
 
-    private data class IdentityFrame(val token: Long, val uid: Int)
+    private val targetUidByUser = ConcurrentHashMap<Int, CachedUid>()
+    private val resolvingTargetUid = ThreadLocal<Boolean>()
+    private val sessionUidFields = ConcurrentHashMap<Class<*>, SessionUidFields>()
 
-    fun isDroidGuardCaller(callingUid: Int): Boolean {
-        if (isDroidGuardUid(callingUid)) return true
-
-        // clearCallingIdentity() changes the Binder UID to system_server's UID. Retain
-        // the original caller only until the matching restoreCallingIdentity() call.
-        return callingUid == Process.SYSTEM_UID && clearedIdentityCallers.get().isNotEmpty()
-    }
-
-    fun beforeClearCallingIdentity() {
-        if (resolvingTargetUid.get()) {
-            pendingIdentityClears.get().add(null)
-            return
-        }
-        val callingUid = Binder.getCallingUid()
-        pendingIdentityClears.get().add(callingUid.takeIf(::isDroidGuardUid))
-    }
-
-    fun afterClearCallingIdentity(token: Long?) {
-        val pending = pendingIdentityClears.get()
-        if (pending.isEmpty()) return
-        val callingUid = pending.removeAt(pending.lastIndex)
-        if (pending.isEmpty()) pendingIdentityClears.remove()
-        if (callingUid == null) return
-        if (token != null) clearedIdentityCallers.get().add(IdentityFrame(token, callingUid))
-    }
-
-    fun afterRestoreCallingIdentity(token: Long?) {
-        if (token == null) return
-        val frames = clearedIdentityCallers.get()
-        val index = frames.indexOfLast { it.token == token }
-        if (index >= 0) frames.removeAt(index)
-        if (frames.isEmpty()) clearedIdentityCallers.remove()
-    }
-
-    fun recordPackageInstallerSessionCaller(session: Any?, callingUid: Int) {
-        if (session != null && isDroidGuardUid(callingUid)) {
-            sessionCallers[session] = callingUid
-        }
-    }
+    fun isDroidGuardCaller(callingUid: Int): Boolean = isDroidGuardUid(callingUid)
 
     fun isDroidGuardPackageInstallerSession(session: Any?): Boolean {
         if (session == null) return false
-        val recordedUid = sessionCallers[session]
-        if (recordedUid != null && isDroidGuardUid(recordedUid)) return true
+        val fields = sessionUidFields.computeIfAbsent(session.javaClass) { type ->
+            SessionUidFields(
+                findIntField(type, "mOriginalInstallerUid"),
+                findIntField(type, "mInstallerUid"),
+            )
+        }
 
-        // PackageInstallerSession performs some verification work on its Handler. On
-        // that thread there is no Binder caller, so use the immutable session creator.
-        val installerUid = readIntField(session, "mOriginalInstallerUid")
-            ?: readIntField(session, "mInstallerUid")
-            ?: return false
-        return isDroidGuardUid(installerUid)
+        return try {
+            val originalUid = fields.originalInstallerUid?.getInt(session)
+            if (originalUid != null && isDroidGuardUid(originalUid)) return true
+
+            val installerUid = fields.installerUid?.getInt(session)
+            installerUid != null && isDroidGuardUid(installerUid)
+        } catch (_: Throwable) {
+            false
+        }
     }
 
-    private fun readIntField(instance: Any, name: String): Int? {
-        var type: Class<*>? = instance.javaClass
-        while (type != null) {
+    private fun findIntField(type: Class<*>, name: String): Field? {
+        var current: Class<*>? = type
+        while (current != null) {
             try {
-                val field: Field = type.getDeclaredField(name)
-                field.isAccessible = true
-                return field.getInt(instance)
+                return current.getDeclaredField(name).takeIf { field ->
+                    if (field.type != Integer.TYPE) return@takeIf false
+                    field.isAccessible = true
+                    true
+                }
             } catch (_: NoSuchFieldException) {
-                type = type.superclass
+                current = current.superclass
             } catch (_: Throwable) {
                 return null
             }
@@ -90,75 +62,55 @@ internal object BinderCallerGuard {
         return null
     }
 
-    fun installIdentityHooks(classLoader: ClassLoader) {
-        try {
-            val binderClass = classLoader.loadClass("android.os.Binder")
-            val clearMethod = binderClass.declaredMethods.firstOrNull {
-                it.name == "clearCallingIdentity" && it.parameterCount == 0
-            } ?: return
-            val restoreMethod = binderClass.declaredMethods.firstOrNull {
-                it.name == "restoreCallingIdentity" && it.parameterCount == 1 &&
-                    it.parameterTypes[0] == java.lang.Long.TYPE
-            } ?: return
-
-            // Register restore first. If hooking clear fails, no thread-local state can
-            // be left behind without a corresponding cleanup hook.
-            XposedHelper.hookAround(
-                restoreMethod,
-                afterCallback = { callback ->
-                    afterRestoreCallingIdentity(callback.args[0] as? Long)
-                },
-                skipCallbacksForDroidGuard = false,
-            )
-            XposedHelper.hookAround(
-                clearMethod,
-                beforeCallback = { beforeClearCallingIdentity() },
-                afterCallback = { callback ->
-                    afterClearCallingIdentity(callback.result as? Long)
-                },
-                skipCallbacksForDroidGuard = false,
-            )
-        } catch (t: Throwable) {
-            XposedHelper.log("Failed to install Binder identity tracking hooks", t)
-        }
-    }
-
     private fun isDroidGuardUid(callingUid: Int): Boolean {
-        // System and isolated framework callers cannot be the target application.
-        if (callingUid < 10_000 || resolvingTargetUid.get()) return false
+        if (callingUid < 10_000 || resolvingTargetUid.get() == true) return false
 
         val userId = callingUid / UID_PER_USER
-        val targetUid = targetUidByUser[userId] ?: resolveTargetUid(userId).also {
-            targetUidByUser[userId] = it ?: UID_NOT_FOUND
-        } ?: return false
+        val targetUid = getTargetUidForUser(userId) ?: return false
+        return callingUid == targetUid
+    }
 
-        return targetUid != UID_NOT_FOUND && callingUid == targetUid
+    private fun getTargetUidForUser(userId: Int): Int? {
+        val now = SystemClock.elapsedRealtime()
+        targetUidByUser[userId]?.let { cached ->
+            if (now < cached.expiresAt) return cached.uid
+        }
+
+        val uid = resolveTargetUid(userId)
+        val ttl = if (uid == null) NEGATIVE_CACHE_TTL_MS else POSITIVE_CACHE_TTL_MS
+        targetUidByUser[userId] = CachedUid(uid, SystemClock.elapsedRealtime() + ttl)
+        return uid
     }
 
     private fun resolveTargetUid(userId: Int): Int? {
-        val wasResolving = resolvingTargetUid.get()
+        if (resolvingTargetUid.get() == true) return null
         resolvingTargetUid.set(true)
-        return try {
-            val appGlobals = Class.forName("android.app.AppGlobals")
-            val packageManager = appGlobals.getMethod("getPackageManager").invoke(null)
-                ?: return null
-            val getPackageUid = packageManager.javaClass.methods.firstOrNull { method ->
-                method.name == "getPackageUid" && method.parameterCount == 3 &&
-                    method.parameterTypes[0] == String::class.java
-            } ?: return null
+        try {
+            val identityToken = Binder.clearCallingIdentity()
+            try {
+                val appGlobals = Class.forName("android.app.AppGlobals")
+                val packageManager = appGlobals.getMethod("getPackageManager").invoke(null)
+                    ?: return null
+                val getPackageUid = packageManager.javaClass.methods.firstOrNull { method ->
+                    method.name == "getPackageUid" && method.parameterCount == 3 &&
+                        method.parameterTypes[0] == String::class.java
+                } ?: return null
 
-            val flagType = getPackageUid.parameterTypes[1]
-            val flags: Any = when (flagType) {
-                java.lang.Long.TYPE -> 0L
-                java.lang.Integer.TYPE -> 0
-                else -> return null
+                val flagType = getPackageUid.parameterTypes[1]
+                val flags: Any = when (flagType) {
+                    java.lang.Long.TYPE -> 0L
+                    java.lang.Integer.TYPE -> 0
+                    else -> return null
+                }
+                return (getPackageUid.invoke(packageManager, TARGET_PACKAGE, flags, userId)
+                    as? Number)?.toInt()?.takeIf { it >= 10_000 }
+            } finally {
+                Binder.restoreCallingIdentity(identityToken)
             }
-            (getPackageUid.invoke(packageManager, TARGET_PACKAGE, flags, userId) as? Number)
-                ?.toInt()
         } catch (_: Throwable) {
-            null
+            return null
         } finally {
-            resolvingTargetUid.set(wasResolving)
+            resolvingTargetUid.remove()
         }
     }
 }

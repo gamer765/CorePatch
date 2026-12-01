@@ -36,7 +36,6 @@ class XposedMain : XposedModule() {
         XposedHelper.log("onSystemServerStarting: Current sdk version is ${Build.VERSION.SDK_INT}")
 
         XposedHelper.setHostClassLoader(param.classLoader)
-        BinderCallerGuard.installIdentityHooks(param.classLoader)
 
         printAllConfig()
 
