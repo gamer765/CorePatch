@@ -91,26 +91,36 @@ internal object BinderCallerGuard {
     }
 
     fun installIdentityHooks(classLoader: ClassLoader) {
-        val binderClass = classLoader.loadClass("android.os.Binder")
-        val clearMethod = binderClass.declaredMethods.firstOrNull {
-            it.name == "clearCallingIdentity" && it.parameterCount == 0
-        } ?: return
-        val restoreMethod = binderClass.declaredMethods.firstOrNull {
-            it.name == "restoreCallingIdentity" && it.parameterCount == 1 &&
-                it.parameterTypes[0] == java.lang.Long.TYPE
-        } ?: return
+        try {
+            val binderClass = classLoader.loadClass("android.os.Binder")
+            val clearMethod = binderClass.declaredMethods.firstOrNull {
+                it.name == "clearCallingIdentity" && it.parameterCount == 0
+            } ?: return
+            val restoreMethod = binderClass.declaredMethods.firstOrNull {
+                it.name == "restoreCallingIdentity" && it.parameterCount == 1 &&
+                    it.parameterTypes[0] == java.lang.Long.TYPE
+            } ?: return
 
-        XposedHelper.hookAround(
-            clearMethod,
-            beforeCallback = { beforeClearCallingIdentity() },
-            afterCallback = { callback -> afterClearCallingIdentity(callback.result as? Long) },
-            skipCallbacksForDroidGuard = false,
-        )
-        XposedHelper.hookAround(
-            restoreMethod,
-            afterCallback = { callback -> afterRestoreCallingIdentity(callback.args[0] as? Long) },
-            skipCallbacksForDroidGuard = false,
-        )
+            // Register restore first. If hooking clear fails, no thread-local state can
+            // be left behind without a corresponding cleanup hook.
+            XposedHelper.hookAround(
+                restoreMethod,
+                afterCallback = { callback ->
+                    afterRestoreCallingIdentity(callback.args[0] as? Long)
+                },
+                skipCallbacksForDroidGuard = false,
+            )
+            XposedHelper.hookAround(
+                clearMethod,
+                beforeCallback = { beforeClearCallingIdentity() },
+                afterCallback = { callback ->
+                    afterClearCallingIdentity(callback.result as? Long)
+                },
+                skipCallbacksForDroidGuard = false,
+            )
+        } catch (t: Throwable) {
+            XposedHelper.log("Failed to install Binder identity tracking hooks", t)
+        }
     }
 
     private fun isDroidGuardUid(callingUid: Int): Boolean {
