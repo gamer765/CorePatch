@@ -4,6 +4,8 @@ import android.annotation.SuppressLint
 import org.lsposed.corepatch.BinderCallerGuard
 import org.lsposed.corepatch.Config
 import org.lsposed.corepatch.XposedHelper.deoptimize
+import org.lsposed.corepatch.XposedHelper.findClassIfExists
+import org.lsposed.corepatch.XposedHelper.hookAround
 import org.lsposed.corepatch.XposedHelper.hookBefore
 import org.lsposed.corepatch.XposedHelper.hostClassLoader
 import org.lsposed.corepatch.XposedHelper.log
@@ -15,6 +17,32 @@ object PackageInstallerSessionHook : BaseHook() {
     override fun hook() {
         val packageInstallerSessionClazz =
             hostClassLoader.loadClass("com.android.server.pm.PackageInstallerSession")
+
+        packageInstallerSessionClazz.declaredMethods
+            .filter { it.name == "handleInstall" }
+            .forEach { method ->
+                hookAround(
+                    method,
+                    before = { callback ->
+                        BinderCallerGuard.enterPackageInstallerSession(callback.thisObject)
+                    },
+                    after = { BinderCallerGuard.exitInstallerScope() },
+                )
+            }
+
+        findClassIfExists("com.android.server.pm.VerifyingSession")
+            ?.declaredMethods
+            ?.filter { it.name == "start" && it.parameterCount == 0 }
+            ?.forEach { method ->
+                hookAround(
+                    method,
+                    before = { callback ->
+                        BinderCallerGuard.enterVerifyingSession(callback.thisObject)
+                    },
+                    after = { BinderCallerGuard.exitInstallerScope() },
+                )
+            }
+
         // https://android.googlesource.com/platform/frameworks/base/+/android16-qpr2-release/services/core/java/com/android/server/pm/PackageInstallerSession.java#3051
         val shouldUseVerificationServiceMethod =
             packageInstallerSessionClazz.declaredMethods.firstOrNull { method ->
