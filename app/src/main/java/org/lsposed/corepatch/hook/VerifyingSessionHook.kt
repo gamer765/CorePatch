@@ -45,6 +45,20 @@ object VerifyingSessionHook : BaseHook() {
             after = { BinderCallerGuard.exitInstallerScope() },
         )
 
+        // These methods may run as separate PackageManager handler callbacks after
+        // verification or rollback finishes, so they need their own session attribution.
+        verifyingSessionClazz.declaredMethods
+            .filter { it.name in setOf("handleVerificationFinished", "handleRollbackEnabled", "handleReturnCode") }
+            .forEach { method ->
+                hookAround(
+                    method,
+                    before = { callback ->
+                        BinderCallerGuard.enterVerifyingSession(callback.thisObject)
+                    },
+                    after = { BinderCallerGuard.exitInstallerScope() },
+                )
+            }
+
         val isAdbVerificationEnabledMethod =
             verifyingSessionClazz.declaredMethods.first { m ->
                 m.name == "isAdbVerificationEnabled" &&
