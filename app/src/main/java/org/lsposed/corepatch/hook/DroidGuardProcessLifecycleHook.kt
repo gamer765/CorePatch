@@ -14,14 +14,20 @@ object DroidGuardProcessLifecycleHook : BaseHook() {
     override fun hook() {
         val activityManagerService =
             hostClassLoader.loadClass("com.android.server.am.ActivityManagerService")
+
+        activityManagerService.declaredConstructors.forEach { constructor ->
+            hookAfterEvenWhenDisabled(constructor) { callback ->
+                BinderCallerGuard.onActivityManagerReady(callback.thisObject)
+            }
+        }
+
         val processDeathMethods = activityManagerService.declaredMethods
             .filter { method ->
                 method.name in setOf("handleAppDiedLocked", "appDiedLocked") &&
                     method.parameterTypes.any { it.simpleName == "ProcessRecord" }
             }
         if (processDeathMethods.isEmpty()) {
-            log("ActivityManager process-death method not found; global guard will remain latched")
-            return
+            log("ActivityManager process-death method not found; using process-list polling only")
         }
         processDeathMethods.forEach { method ->
             hookAfterEvenWhenDisabled(method) { callback ->
@@ -31,5 +37,13 @@ object DroidGuardProcessLifecycleHook : BaseHook() {
                 )
             }
         }
+
+        activityManagerService.declaredMethods
+            .filter { it.name == "systemReady" }
+            .forEach { method ->
+                hookAfterEvenWhenDisabled(method) { callback ->
+                    BinderCallerGuard.onActivityManagerReady(callback.thisObject)
+                }
+            }
     }
 }

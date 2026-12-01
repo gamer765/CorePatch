@@ -61,9 +61,15 @@ object XposedHelper {
     ) : XposedInterface.Hooker {
         override fun intercept(chain: XposedInterface.Chain): Any? {
             val callingUid = Binder.getCallingUid()
-            val bypassCorePatch = BinderCallerGuard.shouldBypassCorePatch(callingUid)
+            val globallyDisabledAtEntry = BinderCallerGuard.isGloballyDisabled()
+            val bypassCorePatch = if (globallyDisabledAtEntry) {
+                BinderCallerGuard.observeCallerWhileGloballyDisabled(callingUid)
+                true
+            } else {
+                BinderCallerGuard.shouldBypassCorePatch(callingUid)
+            }
             if (BinderCallerGuard.isGloballyDisabled() && !runCallbacksWhenGloballyDisabled) {
-                return chain.proceed(chain.args)
+                return chain.proceed()
             }
 
             var result: Any? = null
@@ -73,11 +79,9 @@ object XposedHelper {
             val bcb = BeforeHookCallback(chain)
             // Let DroidGuard observe the unmodified framework behavior. The hooks stay
             // installed, but neither CorePatch callback may change this call's outcome.
-            val runCallbacks = if (BinderCallerGuard.isGloballyDisabled()) {
+            val runCallbacks = if (BinderCallerGuard.isGloballyDisabled())
                 runCallbacksWhenGloballyDisabled
-            } else {
-                !bypassCorePatch || runCallbacksForDroidGuard
-            }
+            else !bypassCorePatch || runCallbacksForDroidGuard
             if (runCallbacks) beforeCallback(bcb)
             if (bcb.isSkipped()) {
                 result = bcb.getSkipResult()

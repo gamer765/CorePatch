@@ -5,6 +5,10 @@ import android.os.Process
 import android.os.SystemClock
 import java.lang.reflect.Field
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** Skips CorePatch's behavior for calls originating from the user's DroidGuard app. */
 internal object BinderCallerGuard {
@@ -27,14 +31,31 @@ internal object BinderCallerGuard {
     private val suppressedUids = ConcurrentHashMap.newKeySet<Int>()
     private val suppressionGenerations = ConcurrentHashMap<Int, Long>()
     private val suppressionLock = Any()
+    private val watchdogWarningLogged = AtomicBoolean(false)
+    private val watchdogExecutor = Executors.newSingleThreadScheduledExecutor { task ->
+        Thread(task, "CorePatch-DroidGuard-watchdog").apply { isDaemon = true }
+    }
+    @Volatile
+    private var activityManagerService: Any? = null
+    private var watchdogFuture: ScheduledFuture<*>? = null
 
     @Volatile
     private var globallyDisabled = false
 
     fun isGloballyDisabled(): Boolean = globallyDisabled
 
+    fun observeCallerWhileGloballyDisabled(callingUid: Int) {
+        if (callingUid < 0 || callingUid % UID_PER_USER < 10_000) return
+        val userId = callingUid / UID_PER_USER
+        if (targetUidByUser[userId]?.uid == callingUid) activateGlobalSuppression(callingUid)
+    }
+
     /** Latch all CorePatch callbacks off until every observed DroidGuard UID process exits. */
     fun shouldBypassCorePatch(callingUid: Int): Boolean {
+        if (globallyDisabled) {
+            observeCallerWhileGloballyDisabled(callingUid)
+            return true
+        }
         if (isDroidGuardUid(callingUid)) {
             activateGlobalSuppression(callingUid)
             return true
@@ -47,50 +68,100 @@ internal object BinderCallerGuard {
             suppressedUids.add(uid)
             suppressionGenerations[uid] = (suppressionGenerations[uid] ?: 0L) + 1L
             globallyDisabled = true
+            ensureWatchdogLocked()
         }
     }
 
-    /** Called after ActivityManager removes a process; keep the latch if the UID still runs. */
-    fun onAppProcessDied(activityManager: Any?, uid: Int) {
-        if (!globallyDisabled) return
-        if (!isDroidGuardUid(uid) || activityManager == null) return
-        val generation = synchronized(suppressionLock) {
-            suppressionGenerations[uid]
-        } ?: return
-        val processList = runCatching {
-            findField(activityManager.javaClass, "mProcessList")?.get(activityManager)
-        }.getOrNull() ?: return
-
-        val records = runCatching {
-            val getter = processList.javaClass.methods.firstOrNull {
-                it.name == "getLruProcessesLOSP" && it.parameterCount == 0
-            } ?: processList.javaClass.declaredMethods.firstOrNull {
-                it.name == "getLruProcessesLOSP" && it.parameterCount == 0
-            }?.apply { isAccessible = true }
-            val value = getter?.invoke(processList)
-                ?: findField(processList.javaClass, "mLruProcesses")?.get(processList)
-            value as? Iterable<*>
-        }.getOrNull() ?: return
-
-        val targetUidStillRunning = runCatching {
-            records.any { record ->
-                record != null && readProcessUid(record) == uid && isProcessRecordAlive(record)
-            }
-        }.getOrDefault(true)
-        if (targetUidStillRunning) return
-
+    fun onActivityManagerReady(activityManager: Any?) {
+        if (activityManager == null) return
+        activityManagerService = activityManager
         synchronized(suppressionLock) {
-            if (suppressionGenerations[uid] != generation) return
-            suppressedUids.remove(uid)
-            suppressionGenerations.remove(uid)
-            globallyDisabled = suppressedUids.isNotEmpty()
+            if (globallyDisabled) ensureWatchdogLocked()
         }
     }
 
     fun onActivityManagerProcessDied(activityManager: Any?, args: Array<Any?>) {
+        if (activityManager != null) activityManagerService = activityManager
         val processRecord = args.firstOrNull { it?.javaClass?.simpleName == "ProcessRecord" } ?: return
-        val uid = runCatching { readProcessUid(processRecord) }.getOrNull() ?: return
-        onAppProcessDied(activityManager, uid)
+        val uid = readProcessUid(processRecord) ?: return
+        // This callback can run while AMS locks are held. Do not resolve package UIDs
+        // or walk ProcessList here; the watchdog performs that work off-lock.
+        if (!suppressedUids.contains(uid)) return
+        runCatching { watchdogExecutor.execute(::runWatchdogSafely) }
+    }
+
+    private fun ensureWatchdogLocked() {
+        if (watchdogFuture?.isDone == false) return
+        watchdogFuture = watchdogExecutor.scheduleWithFixedDelay(
+            ::runWatchdogSafely,
+            1,
+            3,
+            TimeUnit.SECONDS,
+        )
+    }
+
+    private fun runWatchdogSafely() {
+        runCatching { checkSuppressedProcesses() }
+            .onFailure { logWatchdogProblem("process scan failed: ${it.javaClass.simpleName}") }
+    }
+
+    private fun checkSuppressedProcesses() {
+        if (!globallyDisabled) return
+        val service = activityManagerService ?: return
+        val processList = runCatching {
+            findField(service.javaClass, "mProcessList")?.get(service)
+        }.getOrNull() ?: run {
+            logWatchdogProblem("ActivityManager process list is unavailable")
+            return
+        }
+        val processLock = runCatching {
+            findField(service.javaClass, "mProcLock")?.get(service)
+        }.getOrNull() ?: service
+        val generations = synchronized(suppressionLock) {
+            suppressionGenerations.toMap()
+        }
+
+        val runningUids = runCatching {
+            synchronized(processLock) {
+                val getter = processList.javaClass.methods.firstOrNull {
+                    it.name == "getLruProcessesLOSP" && it.parameterCount == 0
+                } ?: processList.javaClass.declaredMethods.firstOrNull {
+                    it.name == "getLruProcessesLOSP" && it.parameterCount == 0
+                }?.apply { isAccessible = true }
+                val records = getter?.invoke(processList)
+                    ?: findField(processList.javaClass, "mLruProcesses")?.get(processList)
+                val iterable = records as? Iterable<*> ?: return@synchronized null
+                iterable.mapNotNull { record ->
+                    record?.takeIf(::isProcessRecordAlive)?.let(::readProcessUid)
+                }.toSet()
+            }
+        }.getOrNull() ?: run {
+            logWatchdogProblem("Unable to inspect ActivityManager process list")
+            return
+        }
+
+        synchronized(suppressionLock) {
+            generations.forEach { (uid, generation) ->
+                if (suppressionGenerations[uid] == generation && !runningUids.contains(uid)) {
+                    suppressedUids.remove(uid)
+                    suppressionGenerations.remove(uid)
+                }
+            }
+            globallyDisabled = suppressedUids.isNotEmpty()
+            if (!globallyDisabled) {
+                watchdogFuture?.cancel(false)
+                watchdogFuture = null
+            }
+        }
+    }
+
+    private fun logWatchdogProblem(message: String) {
+        if (watchdogWarningLogged.compareAndSet(false, true)) {
+            XposedHelper.log(
+                "DroidGuard process watchdog: $message; guard remains disabled",
+                IllegalStateException(message),
+            )
+        }
     }
 
     fun isDroidGuardCaller(callingUid: Int): Boolean {
@@ -145,8 +216,27 @@ internal object BinderCallerGuard {
     private fun isProcessRecordAlive(processRecord: Any): Boolean {
         val getThread = processRecord.javaClass.methods.firstOrNull {
             it.name == "getThread" && it.parameterCount == 0
-        } ?: return true
-        return runCatching { getThread.invoke(processRecord) != null }.getOrDefault(true)
+        } ?: processRecord.javaClass.declaredMethods.firstOrNull {
+            it.name == "getThread" && it.parameterCount == 0
+        }?.apply { isAccessible = true }
+        if (getThread != null) {
+            return runCatching { getThread.invoke(processRecord) != null }.getOrDefault(true)
+        }
+        val threadField = findField(processRecord.javaClass, "mThread")
+            ?: findField(processRecord.javaClass, "thread")
+        if (threadField != null) {
+            return runCatching { threadField.get(processRecord) != null }.getOrDefault(true)
+        }
+        val getPid = processRecord.javaClass.methods.firstOrNull {
+            it.name == "getPid" && it.parameterCount == 0
+        }
+        if (getPid != null) {
+            return runCatching { (getPid.invoke(processRecord) as? Number)?.toInt()?.let { it > 0 } }
+                .getOrNull() ?: true
+        }
+        val pidField = findIntField(processRecord.javaClass, "mPid")
+            ?: findIntField(processRecord.javaClass, "pid")
+        return pidField?.let { runCatching { it.getInt(processRecord) > 0 }.getOrDefault(true) } ?: true
     }
 
     private fun sessionUid(session: Any?): Int? {
