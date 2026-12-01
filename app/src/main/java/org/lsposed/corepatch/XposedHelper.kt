@@ -56,6 +56,7 @@ object XposedHelper {
     internal class CustomHooker(
         val beforeCallback: BeforeCallback = {},
         val afterCallback: AfterCallback = {},
+        private val skipCallbacksForDroidGuard: Boolean = true,
     ) : XposedInterface.Hooker {
         override fun intercept(chain: XposedInterface.Chain): Any? {
             var result: Any? = null
@@ -65,7 +66,8 @@ object XposedHelper {
             val bcb = BeforeHookCallback(chain)
             // Let DroidGuard observe the unmodified framework behavior. The hooks stay
             // installed, but neither CorePatch callback may change this call's outcome.
-            val bypassCorePatch = BinderCallerGuard.isDroidGuardCaller(Binder.getCallingUid())
+            val bypassCorePatch = skipCallbacksForDroidGuard &&
+                BinderCallerGuard.isDroidGuardCaller(Binder.getCallingUid())
             if (!bypassCorePatch) beforeCallback(bcb)
             if (bcb.isSkipped()) {
                 result = bcb.getSkipResult()
@@ -102,6 +104,17 @@ object XposedHelper {
         executable: Executable, callback: AfterCallback
     ): XposedInterface.HookHandle {
         return xposedModule.hook(executable).intercept(CustomHooker(afterCallback = callback))
+    }
+
+    fun hookAround(
+        executable: Executable,
+        beforeCallback: BeforeCallback = {},
+        afterCallback: AfterCallback = {},
+        skipCallbacksForDroidGuard: Boolean = true,
+    ): XposedInterface.HookHandle {
+        return xposedModule.hook(executable).intercept(
+            CustomHooker(beforeCallback, afterCallback, skipCallbacksForDroidGuard)
+        )
     }
 
     fun log(message: String, throwable: Throwable? = null) {
