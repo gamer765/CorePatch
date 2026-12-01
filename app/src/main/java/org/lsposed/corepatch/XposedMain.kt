@@ -11,7 +11,6 @@ import org.lsposed.corepatch.hook.AssetManagerHook
 import org.lsposed.corepatch.hook.FrameworkParsingPackageUtilsHook
 import org.lsposed.corepatch.hook.InstallPackageHelperHook
 import org.lsposed.corepatch.hook.KeySetManagerServiceHook
-import org.lsposed.corepatch.hook.MessageDigestHook
 import org.lsposed.corepatch.hook.NtConfigListServiceImplHook
 import org.lsposed.corepatch.hook.PackageInstallerSessionHook
 import org.lsposed.corepatch.hook.PackageManagerServiceHook
@@ -47,7 +46,6 @@ class XposedMain : XposedModule() {
             FrameworkParsingPackageUtilsHook,
             InstallPackageHelperHook,
             KeySetManagerServiceHook,
-            MessageDigestHook,
             NtConfigListServiceImplHook,
             PackageInstallerSessionHook,
             PackageManagerServiceHook,

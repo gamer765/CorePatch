@@ -63,7 +63,9 @@ internal object BinderCallerGuard {
     }
 
     private fun isDroidGuardUid(callingUid: Int): Boolean {
-        if (callingUid < 10_000 || resolvingTargetUid.get() == true) return false
+        if (callingUid < 0 || callingUid % UID_PER_USER < 10_000 ||
+            resolvingTargetUid.get() == true
+        ) return false
 
         val userId = callingUid / UID_PER_USER
         val targetUid = getTargetUidForUser(userId) ?: return false

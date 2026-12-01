@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import org.lsposed.corepatch.Config
 import org.lsposed.corepatch.XposedHelper.hookBefore
 import org.lsposed.corepatch.XposedHelper.hostClassLoader
+import org.lsposed.corepatch.XposedHelper.log
 
 object ApkSigningBlockUtilsHook : BaseHook() {
     override val name = "ApkSigningBlockUtilsHook"
@@ -26,6 +27,22 @@ object ApkSigningBlockUtilsHook : BaseHook() {
         hookBefore(verifyIntegrityForVerityBasedAlgorithmMethod) { callback ->
             if (Config.isBypassVerificationEnabled()) {
                 callback.returnAndSkip(null)
+            }
+        }
+
+        // Scope the digest bypass to APK content-integrity verification rather than
+        // changing MessageDigest.isEqual for every caller in system_server.
+        val verifyIntegrityMethods = apkSigningBlockUtilsClazz.declaredMethods.filter { method ->
+            method.name == "verifyIntegrity" && method.returnType == java.lang.Void.TYPE
+        }
+        if (verifyIntegrityMethods.isEmpty()) {
+            log("ApkSigningBlockUtils.verifyIntegrity not found; digest bypass unavailable")
+        }
+        verifyIntegrityMethods.forEach { method ->
+            hookBefore(method) { callback ->
+                if (Config.isBypassVerificationEnabled()) {
+                    callback.returnAndSkip(null)
+                }
             }
         }
     }

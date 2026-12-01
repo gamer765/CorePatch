@@ -26,11 +26,10 @@ object PackageInstallerSessionHook : BaseHook() {
         val startDeveloperVerificationSessionMethod =
             packageInstallerSessionClazz.declaredMethods.firstOrNull { method ->
                 method.name == "startDeveloperVerificationSession"
-            } ?: run {
-                log("startDeveloperVerificationSession not found; skipping hook")
-                return
             }
-        if (!deoptimize(startDeveloperVerificationSessionMethod)) {
+        if (startDeveloperVerificationSessionMethod == null) {
+            log("startDeveloperVerificationSession not found; hooking non-inlined callers only")
+        } else if (!deoptimize(startDeveloperVerificationSessionMethod)) {
             log("failed to deoptimize startDeveloperVerificationSession")
         }
 
