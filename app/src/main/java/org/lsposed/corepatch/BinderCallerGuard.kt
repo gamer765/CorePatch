@@ -95,7 +95,7 @@ internal object BinderCallerGuard {
         watchdogFuture = watchdogExecutor.scheduleWithFixedDelay(
             ::runWatchdogSafely,
             1,
-            3,
+            5,
             TimeUnit.SECONDS,
         )
     }
@@ -128,11 +128,12 @@ internal object BinderCallerGuard {
                 } ?: processList.javaClass.declaredMethods.firstOrNull {
                     it.name == "getLruProcessesLOSP" && it.parameterCount == 0
                 }?.apply { isAccessible = true }
-                val records = getter?.invoke(processList)
+                val records = runCatching { getter?.invoke(processList) }.getOrNull()
                     ?: findField(processList.javaClass, "mLruProcesses")?.get(processList)
                 val iterable = records as? Iterable<*> ?: return@synchronized null
-                iterable.mapNotNull { record ->
-                    record?.takeIf(::isProcessRecordAlive)?.let(::readProcessUid)
+                val activeRecords = iterable.filterNotNull().filter(::isProcessRecordAlive)
+                activeRecords.map { record ->
+                    readProcessUid(record) ?: error("Could not read a running ProcessRecord UID")
                 }.toSet()
             }
         }.getOrNull() ?: run {
@@ -202,12 +203,12 @@ internal object BinderCallerGuard {
     }
 
     private fun readProcessUid(processRecord: Any): Int? {
-        return runCatching {
-            val uidGetter = processRecord.javaClass.methods.firstOrNull {
+        val uidGetter = processRecord.javaClass.methods.firstOrNull {
                 it.name == "getUid" && it.parameterCount == 0 && it.returnType == Integer.TYPE
             }
-            val uid = (uidGetter?.invoke(processRecord) as? Number)?.toInt()
-            if (uid != null) return@runCatching uid
+        val uid = runCatching { (uidGetter?.invoke(processRecord) as? Number)?.toInt() }.getOrNull()
+        if (uid != null) return uid
+        return runCatching {
             val info = findField(processRecord.javaClass, "info")?.get(processRecord)
             if (info != null) findIntField(info.javaClass, "uid")?.getInt(info) else null
         }.getOrNull()
@@ -220,23 +221,24 @@ internal object BinderCallerGuard {
             it.name == "getThread" && it.parameterCount == 0
         }?.apply { isAccessible = true }
         if (getThread != null) {
-            return runCatching { getThread.invoke(processRecord) != null }.getOrDefault(true)
+            runCatching { getThread.invoke(processRecord) != null }.getOrNull()?.let { return it }
         }
         val threadField = findField(processRecord.javaClass, "mThread")
             ?: findField(processRecord.javaClass, "thread")
         if (threadField != null) {
-            return runCatching { threadField.get(processRecord) != null }.getOrDefault(true)
+            runCatching { threadField.get(processRecord) != null }.getOrNull()?.let { return it }
         }
         val getPid = processRecord.javaClass.methods.firstOrNull {
             it.name == "getPid" && it.parameterCount == 0
         }
         if (getPid != null) {
-            return runCatching { (getPid.invoke(processRecord) as? Number)?.toInt()?.let { it > 0 } }
-                .getOrNull() ?: true
+            runCatching {
+                (getPid.invoke(processRecord) as? Number)?.toInt()?.let { it > 0 }
+            }.getOrNull()?.let { return it }
         }
         val pidField = findIntField(processRecord.javaClass, "mPid")
             ?: findIntField(processRecord.javaClass, "pid")
-        return pidField?.let { runCatching { it.getInt(processRecord) > 0 }.getOrDefault(true) } ?: true
+        return pidField?.let { runCatching { it.getInt(processRecord) > 0 }.getOrDefault(false) } ?: false
     }
 
     private fun sessionUid(session: Any?): Int? {
