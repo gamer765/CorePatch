@@ -24,6 +24,74 @@ internal object BinderCallerGuard {
     private val sessionUidFields = ConcurrentHashMap<Class<*>, SessionUidFields>()
     private val activeInstallerUid = ThreadLocal<Int>()
     private val previousInstallerUids = ThreadLocal<MutableList<Int?>>()
+    private val suppressedUids = ConcurrentHashMap.newKeySet<Int>()
+    private val suppressionGenerations = ConcurrentHashMap<Int, Long>()
+    private val suppressionLock = Any()
+
+    @Volatile
+    private var globallyDisabled = false
+
+    fun isGloballyDisabled(): Boolean = globallyDisabled
+
+    /** Latch all CorePatch callbacks off until every observed DroidGuard UID process exits. */
+    fun shouldBypassCorePatch(callingUid: Int): Boolean {
+        if (isDroidGuardUid(callingUid)) {
+            activateGlobalSuppression(callingUid)
+            return true
+        }
+        return globallyDisabled || isDroidGuardCaller(callingUid)
+    }
+
+    private fun activateGlobalSuppression(uid: Int) {
+        synchronized(suppressionLock) {
+            suppressedUids.add(uid)
+            suppressionGenerations[uid] = (suppressionGenerations[uid] ?: 0L) + 1L
+            globallyDisabled = true
+        }
+    }
+
+    /** Called after ActivityManager removes a process; keep the latch if the UID still runs. */
+    fun onAppProcessDied(activityManager: Any?, uid: Int) {
+        if (!globallyDisabled) return
+        if (!isDroidGuardUid(uid) || activityManager == null) return
+        val generation = synchronized(suppressionLock) {
+            suppressionGenerations[uid]
+        } ?: return
+        val processList = runCatching {
+            findField(activityManager.javaClass, "mProcessList")?.get(activityManager)
+        }.getOrNull() ?: return
+
+        val records = runCatching {
+            val getter = processList.javaClass.methods.firstOrNull {
+                it.name == "getLruProcessesLOSP" && it.parameterCount == 0
+            } ?: processList.javaClass.declaredMethods.firstOrNull {
+                it.name == "getLruProcessesLOSP" && it.parameterCount == 0
+            }?.apply { isAccessible = true }
+            val value = getter?.invoke(processList)
+                ?: findField(processList.javaClass, "mLruProcesses")?.get(processList)
+            value as? Iterable<*>
+        }.getOrNull() ?: return
+
+        val targetUidStillRunning = runCatching {
+            records.any { record ->
+                record != null && readProcessUid(record) == uid && isProcessRecordAlive(record)
+            }
+        }.getOrDefault(true)
+        if (targetUidStillRunning) return
+
+        synchronized(suppressionLock) {
+            if (suppressionGenerations[uid] != generation) return
+            suppressedUids.remove(uid)
+            suppressionGenerations.remove(uid)
+            globallyDisabled = suppressedUids.isNotEmpty()
+        }
+    }
+
+    fun onActivityManagerProcessDied(activityManager: Any?, args: Array<Any?>) {
+        val processRecord = args.firstOrNull { it?.javaClass?.simpleName == "ProcessRecord" } ?: return
+        val uid = runCatching { readProcessUid(processRecord) }.getOrNull() ?: return
+        onAppProcessDied(activityManager, uid)
+    }
 
     fun isDroidGuardCaller(callingUid: Int): Boolean {
         if (isDroidGuardUid(callingUid)) return true
@@ -55,8 +123,30 @@ internal object BinderCallerGuard {
             previousInstallerUids.set(previous)
         }
         previous.add(activeInstallerUid.get())
-        if (uid != null && isDroidGuardUid(uid)) activeInstallerUid.set(uid)
+        if (uid != null && isDroidGuardUid(uid)) {
+            activeInstallerUid.set(uid)
+            activateGlobalSuppression(uid)
+        }
         else activeInstallerUid.remove()
+    }
+
+    private fun readProcessUid(processRecord: Any): Int? {
+        return runCatching {
+            val uidGetter = processRecord.javaClass.methods.firstOrNull {
+                it.name == "getUid" && it.parameterCount == 0 && it.returnType == Integer.TYPE
+            }
+            val uid = (uidGetter?.invoke(processRecord) as? Number)?.toInt()
+            if (uid != null) return@runCatching uid
+            val info = findField(processRecord.javaClass, "info")?.get(processRecord)
+            if (info != null) findIntField(info.javaClass, "uid")?.getInt(info) else null
+        }.getOrNull()
+    }
+
+    private fun isProcessRecordAlive(processRecord: Any): Boolean {
+        val getThread = processRecord.javaClass.methods.firstOrNull {
+            it.name == "getThread" && it.parameterCount == 0
+        } ?: return true
+        return runCatching { getThread.invoke(processRecord) != null }.getOrDefault(true)
     }
 
     private fun sessionUid(session: Any?): Int? {

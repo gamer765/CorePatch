@@ -57,8 +57,15 @@ object XposedHelper {
         val beforeCallback: BeforeCallback = {},
         val afterCallback: AfterCallback = {},
         private val runCallbacksForDroidGuard: Boolean = false,
+        private val runCallbacksWhenGloballyDisabled: Boolean = false,
     ) : XposedInterface.Hooker {
         override fun intercept(chain: XposedInterface.Chain): Any? {
+            val callingUid = Binder.getCallingUid()
+            val bypassCorePatch = BinderCallerGuard.shouldBypassCorePatch(callingUid)
+            if (BinderCallerGuard.isGloballyDisabled() && !runCallbacksWhenGloballyDisabled) {
+                return chain.proceed(chain.args)
+            }
+
             var result: Any? = null
             var throwable: Throwable? = null
             var skipped = false
@@ -66,8 +73,12 @@ object XposedHelper {
             val bcb = BeforeHookCallback(chain)
             // Let DroidGuard observe the unmodified framework behavior. The hooks stay
             // installed, but neither CorePatch callback may change this call's outcome.
-            val bypassCorePatch = BinderCallerGuard.isDroidGuardCaller(Binder.getCallingUid())
-            if (!bypassCorePatch || runCallbacksForDroidGuard) beforeCallback(bcb)
+            val runCallbacks = if (BinderCallerGuard.isGloballyDisabled()) {
+                runCallbacksWhenGloballyDisabled
+            } else {
+                !bypassCorePatch || runCallbacksForDroidGuard
+            }
+            if (runCallbacks) beforeCallback(bcb)
             if (bcb.isSkipped()) {
                 result = bcb.getSkipResult()
                 skipped = true
@@ -82,7 +93,7 @@ object XposedHelper {
             }
 
             val acb = AfterHookCallback(chain, result, throwable)
-            if (!bypassCorePatch || runCallbacksForDroidGuard) afterCallback(acb)
+            if (runCallbacks) afterCallback(acb)
             result = acb.result
             throwable = acb.throwable
 
@@ -115,6 +126,18 @@ object XposedHelper {
                 beforeCallback = before,
                 afterCallback = after,
                 runCallbacksForDroidGuard = true,
+            )
+        )
+    }
+
+    fun hookAfterEvenWhenDisabled(
+        executable: Executable,
+        callback: AfterCallback,
+    ): XposedInterface.HookHandle {
+        return xposedModule.hook(executable).intercept(
+            CustomHooker(
+                afterCallback = callback,
+                runCallbacksWhenGloballyDisabled = true,
             )
         )
     }

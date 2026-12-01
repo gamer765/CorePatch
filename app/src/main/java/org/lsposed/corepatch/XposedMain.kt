@@ -9,6 +9,7 @@ import org.lsposed.corepatch.hook.ApkSigningBlockUtilsHook
 import org.lsposed.corepatch.hook.ApplicationInfoHook
 import org.lsposed.corepatch.hook.AssetManagerHook
 import org.lsposed.corepatch.hook.FrameworkParsingPackageUtilsHook
+import org.lsposed.corepatch.hook.DroidGuardProcessLifecycleHook
 import org.lsposed.corepatch.hook.InstallPackageHelperHook
 import org.lsposed.corepatch.hook.KeySetManagerServiceHook
 import org.lsposed.corepatch.hook.NtConfigListServiceImplHook
@@ -39,6 +40,7 @@ class XposedMain : XposedModule() {
         printAllConfig()
 
         val hooks = listOf(
+            DroidGuardProcessLifecycleHook,
             ApkSignatureVerifierHook,
             ApkSigningBlockUtilsHook,
             ApplicationInfoHook,
